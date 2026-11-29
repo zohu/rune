@@ -495,8 +495,22 @@ fn on_quit_request_defaults_to_none_and_keeps_on_close_request_and_on_quit_indep
     assert!(app.on_quit.is_some());
     let mut rt = Runtime::new(0u32, |_: &u32, _: &mut Cx<u32>| el(), (100.0, 100.0), Env::default());
     let mut resp = crate::QuitResponse::Defer;
-    let f = app.on_quit_request.unwrap();
-    rt.update(|s, tx| resp = f(s, tx));
+    let hook = app.on_quit_request.unwrap();
+    rt.update(|s, tx| resp = hook.call(s, crate::QuitReason::User, tx));
     assert_eq!(resp, crate::QuitResponse::Quit);
     assert_eq!(rt.state, 1);
+
+    let with_reason = App::new(spec()).on_quit_request_with_reason(|n, reason, _| {
+        if reason == crate::QuitReason::SessionEnd {
+            *n += 100;
+            crate::QuitResponse::Quit
+        } else {
+            *n += 1;
+            crate::QuitResponse::Defer
+        }
+    });
+    let hook = with_reason.on_quit_request.unwrap();
+    rt.update(|s, tx| resp = hook.call(s, crate::QuitReason::SessionEnd, tx));
+    assert_eq!(resp, crate::QuitResponse::Quit);
+    assert_eq!(rt.state, 101);
 }

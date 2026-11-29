@@ -222,14 +222,16 @@ impl Windows {
     /// Handles a pending macOS `NSTerminateLater` quit request: asks live non-finished hosts in
     /// registration order until one defers or all allow, then schedules the single native reply.
     pub(super) fn quit_request(&mut self, event_loop: &ActiveEventLoop) {
-        if !crate::quit::quit_request_asking() {
+        let Some(reason) = crate::quit::quit_request_reason() else {
             return;
-        }
-        let allow = quit_request_hosts(
-            &mut self.hosts,
-            |h| h.quit_request_hook(event_loop),
-            |h| h.finished(),
-        );
+        };
+        let allow = crate::quit::with_quit_reason(reason, || {
+            quit_request_hosts(
+                &mut self.hosts,
+                |h| h.quit_request_hook(event_loop, reason),
+                |h| h.finished(),
+            )
+        });
         crate::quit::finish_quit_request(allow);
     }
 

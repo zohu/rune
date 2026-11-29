@@ -97,11 +97,17 @@ fn script_events_close_request_reaches_headless_host() {
 fn script_events_quit_request_reaches_headless_host() {
     let script = parse_script(json!([
         {"t": 0.25, "quit_request": true},
+        {"t": 0.5, "quit_request": "user"},
+        {"t": 0.75, "quit_request": "session_end"},
+        {"t": 1.0, "quit_request": "unknown"},
     ]));
-    assert_eq!(script.len(), 1);
+    assert_eq!(script.len(), 4);
     assert_eq!(script[0].t, 0.25);
     assert!(matches!(script[0].public().event, ScriptEvent::QuitRequest));
-    assert!(matches!(script[0].kind, Kind::QuitRequest));
+    assert!(matches!(script[0].kind, Kind::QuitRequest(crate::QuitReason::User)));
+    assert!(matches!(script[1].kind, Kind::QuitRequest(crate::QuitReason::User)));
+    assert!(matches!(script[2].kind, Kind::QuitRequest(crate::QuitReason::SessionEnd)));
+    assert!(matches!(script[3].kind, Kind::QuitRequest(crate::QuitReason::Unknown)));
 
     let mut rt = Runtime::new((), |_: &(), _: &mut crate::Cx<()>| crate::el(), (100.0, 100.0), Env::default());
     let (core, mut app) = rt.split_mut();

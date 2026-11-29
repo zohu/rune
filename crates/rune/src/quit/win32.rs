@@ -74,6 +74,7 @@ unsafe extern "system" fn procedure(hwnd: HWND, message: u32, w: WPARAM, l: LPAR
                 answer(true);
             } else {
                 // Another app refused, or the user cancelled: the app runs on.
+                super::set_session_ending(false);
                 super::send(Event::Cancel);
             }
             0
@@ -85,6 +86,7 @@ unsafe extern "system" fn procedure(hwnd: HWND, message: u32, w: WPARAM, l: LPAR
 
 /// Starts the quit and has the loop run the hooks, before the answer when the loop can run.
 fn answer(ending: bool) {
+    super::set_session_ending(true);
     // The loop carries out the effects when the quit reaches it.
     let _ = super::send(Event::Start { ending, after: super::After::Exit });
     let sent = DELIVER.with(|d| d.try_borrow().ok().and_then(|d| d.as_ref().map(|d| d(ending)))).unwrap_or(false);

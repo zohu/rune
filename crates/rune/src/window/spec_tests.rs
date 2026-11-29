@@ -179,6 +179,7 @@ fn forwarded_window_spec_builders_and_map_app_configure_the_inner_app() {
         .on_popup_menu(|_, _, _| {})
         .on_close_request(|_, _| crate::CloseResponse::Close)
         .on_quit_request(|_, _| crate::QuitResponse::Quit)
+        .on_quit_request_with_reason(|_, _, _| crate::QuitResponse::Quit)
         .on_close(|_, _| {})
         .on_quit(|_, _| {})
         .turn_scope(|_| {}, |_| {})

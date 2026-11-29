@@ -34,7 +34,8 @@ use crate::tooling::{AppSpec, Args};
 
 #[path = "app/quit_request.rs"]
 mod quit_request;
-pub use quit_request::QuitResponse;
+pub use quit_request::{QuitReason, QuitResponse};
+pub(crate) use quit_request::QuitRequestHook;
 #[path = "app/web.rs"]
 mod web;
 #[cfg(target_arch = "wasm32")]
@@ -130,7 +131,7 @@ pub struct App<S: 'static> {
     pub(crate) standard_menus: bool,
     pub(crate) keep_running: bool,
     pub(crate) on_close_request: Option<fn(&mut S, &mut Tx) -> CloseResponse>,
-    pub(crate) on_quit_request: Option<fn(&mut S, &mut Tx) -> QuitResponse>,
+    pub(crate) on_quit_request: Option<QuitRequestHook<S>>,
     pub(crate) on_close: Option<fn(&mut S, &mut Tx)>,
     pub(crate) on_quit: Option<fn(&mut S, &mut Tx)>,
     #[cfg(not(target_arch = "wasm32"))]

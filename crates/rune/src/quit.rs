@@ -16,6 +16,8 @@
 
 #[cfg(not(target_arch = "wasm32"))]
 use std::sync::Mutex;
+#[cfg(not(target_arch = "wasm32"))]
+use std::sync::atomic::{AtomicBool, AtomicU8, Ordering};
 
 #[cfg(target_os = "macos")]
 mod mac;
@@ -112,7 +114,75 @@ pub(crate) fn step(state: State, event: Event) -> (State, Vec<Effect>) {
 
 #[cfg(not(target_arch = "wasm32"))]
 static STATE: Mutex<State> = Mutex::new(State::Running);
+#[cfg(not(target_arch = "wasm32"))]
+static SESSION_ENDING: AtomicBool = AtomicBool::new(false);
+#[cfg(not(target_arch = "wasm32"))]
+static QUIT_REASON: AtomicU8 = AtomicU8::new(REASON_UNKNOWN);
 static FAST_EXIT: std::sync::OnceLock<fn()> = std::sync::OnceLock::new();
+
+#[cfg(not(target_arch = "wasm32"))]
+const REASON_UNKNOWN: u8 = 0;
+#[cfg(not(target_arch = "wasm32"))]
+const REASON_USER: u8 = 1;
+#[cfg(not(target_arch = "wasm32"))]
+const REASON_SESSION_END: u8 = 2;
+
+#[cfg(not(target_arch = "wasm32"))]
+#[cfg_attr(not(target_os = "macos"), allow(dead_code))]
+const fn encode_reason(reason: crate::QuitReason) -> u8 {
+    match reason {
+        crate::QuitReason::Unknown => REASON_UNKNOWN,
+        crate::QuitReason::User => REASON_USER,
+        crate::QuitReason::SessionEnd => REASON_SESSION_END,
+    }
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+const fn decode_reason(raw: u8) -> crate::QuitReason {
+    match raw {
+        REASON_USER => crate::QuitReason::User,
+        REASON_SESSION_END => crate::QuitReason::SessionEnd,
+        _ => crate::QuitReason::Unknown,
+    }
+}
+
+thread_local! {
+    static SCOPED_REASON: std::cell::Cell<Option<crate::QuitReason>> = const { std::cell::Cell::new(None) };
+}
+
+/// Runs `f` with `reason` as the active [`quit_reason`] on this thread, restoring the previous
+/// scoped value on return or unwind.
+pub(crate) fn with_quit_reason<T>(reason: crate::QuitReason, f: impl FnOnce() -> T) -> T {
+    struct Restore(Option<crate::QuitReason>);
+    impl Drop for Restore {
+        fn drop(&mut self) { SCOPED_REASON.set(self.0); }
+    }
+
+    let _restore = Restore(SCOPED_REASON.replace(Some(reason)));
+    f()
+}
+
+/// Records the process-level quit reason once a quit proceeds.
+#[cfg(not(target_arch = "wasm32"))]
+#[cfg_attr(not(target_os = "macos"), allow(dead_code))]
+pub(crate) fn record_quit_reason(reason: crate::QuitReason) {
+    QUIT_REASON.store(encode_reason(reason), Ordering::Release);
+    if reason == crate::QuitReason::SessionEnd {
+        SESSION_ENDING.store(true, Ordering::Release);
+    }
+}
+
+/// Updates whether the OS session is ending (Windows `WM_QUERYENDSESSION` / `WM_ENDSESSION`).
+#[cfg(not(target_arch = "wasm32"))]
+#[cfg_attr(not(target_os = "windows"), allow(dead_code))]
+pub(crate) fn set_session_ending(ending: bool) {
+    SESSION_ENDING.store(ending, Ordering::Release);
+    if ending {
+        QUIT_REASON.store(REASON_SESSION_END, Ordering::Release);
+    } else {
+        QUIT_REASON.store(REASON_UNKNOWN, Ordering::Release);
+    }
+}
 
 /// How a quitting app ends: fast, unless it asked for an orderly exit (`orderly_exit`).
 static ORDERLY: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
@@ -276,6 +346,41 @@ pub fn quitting() -> bool {
     { false }
 }
 
+/// Whether the OS session is ending: Windows `WM_QUERYENDSESSION`/`WM_ENDSESSION` (while not
+/// cancelled), or a macOS logout, restart, or shutdown quit request.
+pub fn session_ending() -> bool {
+    if SCOPED_REASON.get() == Some(crate::QuitReason::SessionEnd) {
+        return true;
+    }
+    #[cfg(not(target_arch = "wasm32"))]
+    { SESSION_ENDING.load(Ordering::Acquire) }
+    #[cfg(target_arch = "wasm32")]
+    { false }
+}
+
+/// The source of the active quit request or quit in progress.
+///
+/// Inside [`App::on_quit_request`](crate::App::on_quit_request),
+/// [`App::on_quit_request_with_reason`](crate::App::on_quit_request_with_reason),
+/// [`App::on_quit`](crate::App::on_quit), and termination [`App::on_close`](crate::App::on_close),
+/// this returns the synchronously captured [`QuitReason`](crate::QuitReason). Returns
+/// [`QuitReason::SessionEnd`](crate::QuitReason::SessionEnd) whenever [`session_ending`] is
+/// `true`, and [`QuitReason::Unknown`](crate::QuitReason::Unknown) when no source is known.
+pub fn quit_reason() -> crate::QuitReason {
+    if let Some(reason) = SCOPED_REASON.get() {
+        return reason;
+    }
+    #[cfg(not(target_arch = "wasm32"))]
+    {
+        if SESSION_ENDING.load(Ordering::Acquire) {
+            return crate::QuitReason::SessionEnd;
+        }
+        decode_reason(QUIT_REASON.load(Ordering::Acquire))
+    }
+    #[cfg(target_arch = "wasm32")]
+    { crate::QuitReason::Unknown }
+}
+
 /// Hooks the system's quit requests into the loop: `send` delivers a quit (`true` when the
 /// session ends now and the windows must close) to `Windows`, and `request` wakes the loop on
 /// macOS when `applicationShouldTerminate:` defers to registered `App::on_quit_request` hooks.
@@ -303,11 +408,12 @@ pub(crate) fn set_has_quit_request_hooks(any: bool) {
     }
 }
 
-/// Whether an OS quit request is currently waiting for hosts' `on_quit_request` hooks to decide.
+/// Returns the synchronously captured quit reason if an OS quit request is currently waiting for
+/// hosts' `on_quit_request` hooks to decide.
 #[cfg(not(target_arch = "wasm32"))]
 #[cfg_attr(not(target_os = "macos"), allow(dead_code))]
-pub(crate) fn quit_request_asking() -> bool {
-    request::is_asking()
+pub(crate) fn quit_request_reason() -> Option<crate::QuitReason> {
+    request::asking_reason()
 }
 
 /// Records the hooks' combined decision (`true` = allow quit, `false` = defer) for an in-flight

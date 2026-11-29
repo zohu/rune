@@ -62,18 +62,20 @@ pub(in crate::window) enum CloseDecision {
     Defer,
 }
 
-/// Evaluates [`crate::App::on_quit_request`] for an OS application-level quit request without
-/// starting a quit or hiding the window. Flushes clipboard updates produced by the hook.
+/// Evaluates [`crate::App::on_quit_request`] / [`crate::App::on_quit_request_with_reason`] for an
+/// OS application-level quit request without starting a quit or hiding the window. Flushes
+/// clipboard updates produced by the hook.
 pub(in crate::window) fn quit_request_core(
     app: &mut dyn WindowApp,
     clipboard: &mut crate::clipboard::Client,
     finished: bool,
     exiting: bool,
+    reason: crate::QuitReason,
 ) -> Option<crate::QuitResponse> {
     if finished || exiting {
         return None;
     }
-    let response = app.run_on_quit_request()?;
+    let response = app.run_on_quit_request(reason)?;
     clipboard.flush_core(app.rt_mut());
     Some(response)
 }
@@ -777,12 +779,17 @@ impl Host {
     /// inside a normal update transaction, applies any `Tx` shell requests (for example `Tx::quit`
     /// or `Tx::show_window`), and on `QuitResponse::Defer` requests a redraw (or covered frame /
     /// pending wakes) so a confirmation dialog draws immediately once AppKit leaves modal mode.
-    pub(in crate::window) fn quit_request_in_turn(&mut self, event_loop: &ActiveEventLoop) -> Option<crate::QuitResponse> {
+    pub(in crate::window) fn quit_request_in_turn(
+        &mut self,
+        event_loop: &ActiveEventLoop,
+        reason: crate::QuitReason,
+    ) -> Option<crate::QuitResponse> {
         let response = quit_request_core(
             &mut *self.app,
             &mut self.clipboard,
             self.life.finished(),
             event_loop.exiting(),
+            reason,
         )?;
         self.shell(event_loop);
         if response == crate::QuitResponse::Defer

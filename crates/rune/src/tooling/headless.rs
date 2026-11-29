@@ -386,7 +386,7 @@ fn run_headless(prep: HeadlessPrep, config: HeadlessConfig, app: &mut dyn Headle
                 // The one window always shows here.
                 Kind::Reopen => app.run_reopen(),
                 Kind::CloseRequest => { let _ = app.run_close_request(); }
-                Kind::QuitRequest => { let _ = app.run_quit_request(); }
+                &Kind::QuitRequest(reason) => { let _ = app.run_quit_request(reason); }
                 Kind::OpenUrl(url) => app.run_open_url(url),
                 Kind::OpenFiles(paths) => app.run_open_files(paths),
                 Kind::Shortcut(shortcut) => shortcuts_core.fire(shortcut).unwrap_or_else(|e| die(&format!("script shortcut: {e}"))),

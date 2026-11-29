@@ -150,7 +150,8 @@ pub enum ScriptEvent {
     /// # );
     /// ```
     CloseRequest,
-    /// `{"quit_request": true}`: an application-level quit request (`App::on_quit_request`).
+    /// `{"quit_request": true}` (or `{"quit_request": "user" | "session_end" | "unknown"}`):
+    /// an application-level quit request (`App::on_quit_request` / `App::on_quit_request_with_reason`).
     ///
     /// ```
     /// # use rune::tooling::ScriptEvent;

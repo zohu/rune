@@ -1,9 +1,53 @@
-//! Application-level quit consent (`QuitResponse` and `App::on_quit_request`).
+//! Application-level quit consent (`QuitReason`, `QuitResponse`, `App::on_quit_request`, and
+//! `App::on_quit_request_with_reason`).
 
 use crate::el::Tx;
 use super::App;
 
-/// Decision returned by [`App::on_quit_request`] and
+/// Origin of an application-level quit request or active quit.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum QuitReason {
+    /// Confirmed interactive user quit (macOS ⌘Q / menu Quit / Dock Quit without session-end reason; headless user quit_request).
+    User,
+    /// OS session logout, restart, or shutdown.
+    SessionEnd,
+    /// Quit source could not be determined safely.
+    #[default]
+    Unknown,
+}
+
+/// Stored application quit-request hook on [`App`].
+pub(crate) enum QuitRequestHook<S> {
+    Plain(fn(&mut S, &mut Tx) -> QuitResponse),
+    WithReason(fn(&mut S, QuitReason, &mut Tx) -> QuitResponse),
+}
+
+impl<S> Clone for QuitRequestHook<S> {
+    fn clone(&self) -> Self { *self }
+}
+
+impl<S> Copy for QuitRequestHook<S> {}
+
+impl<S: 'static> QuitRequestHook<S> {
+    pub(crate) fn call(self, state: &mut S, reason: QuitReason, tx: &mut Tx) -> QuitResponse {
+        match self {
+            Self::Plain(f) => {
+                #[cfg(feature = "hot")]
+                { crate::hot::patched_or_original!("on_quit_request", f, state, tx) }
+                #[cfg(not(feature = "hot"))]
+                { f(state, tx) }
+            }
+            Self::WithReason(f) => {
+                #[cfg(feature = "hot")]
+                { crate::hot::patched_or_original!("on_quit_request_with_reason", f, state, reason, tx) }
+                #[cfg(not(feature = "hot"))]
+                { f(state, reason, tx) }
+            }
+        }
+    }
+}
+
+/// Decision returned by [`App::on_quit_request`], [`App::on_quit_request_with_reason`], and
 /// [`WindowSpec::on_quit_request`](crate::WindowSpec::on_quit_request) when macOS asks whether
 /// the application should terminate (Dock Quit, the default Quit menu item / unhandled ⌘Q,
 /// logout, restart, or shutdown).
@@ -54,7 +98,12 @@ impl<S: 'static> App<S> {
     /// requests (the close button, Alt+F4) use [`App::on_close_request`]; Windows session
     /// shutdown (`WM_QUERYENDSESSION` / `ShutdownBlockReasonCreate`), Linux portal inhibition
     /// (`org.freedesktop.portal.Inhibit`), and the web's `beforeunload` are not interactive
-    /// quit-dialog hooks. Headless scripts deliver it with `{"quit_request": true}`.
+    /// quit-dialog hooks. Headless scripts deliver it with `{"quit_request": true}` (or
+    /// `{"quit_request": "user" | "session_end" | "unknown"}`).
+    ///
+    /// Call [`quit_reason`](crate::quit_reason) inside this hook, or use
+    /// [`App::on_quit_request_with_reason`], to distinguish interactive user quits from OS
+    /// logout, restart, or shutdown.
     ///
     /// ```no_run
     /// use rune::{App, AppSpec, QuitResponse, el};
@@ -66,7 +115,35 @@ impl<S: 'static> App<S> {
     ///     .run();
     /// ```
     pub fn on_quit_request(mut self, f: fn(&mut S, &mut Tx) -> QuitResponse) -> Self {
-        self.on_quit_request = Some(f);
+        self.on_quit_request = Some(QuitRequestHook::Plain(f));
+        self
+    }
+
+    /// Like [`App::on_quit_request`], passing the synchronously captured [`QuitReason`] so the
+    /// hook can distinguish interactive user quits from OS logout, restart, or shutdown.
+    ///
+    /// Replaces any prior [`App::on_quit_request`] or [`App::on_quit_request_with_reason`]
+    /// callback on this [`App`].
+    ///
+    /// ```no_run
+    /// use rune::{App, AppSpec, QuitReason, QuitResponse, el};
+    ///
+    /// App::new(AppSpec::new("Notes", (480.0, 320.0), || (true, false), |_, _| el()))
+    ///     .on_quit_request_with_reason(|(dirty, confirm), reason, _| {
+    ///         if reason == QuitReason::User && *dirty {
+    ///             *confirm = true;
+    ///             QuitResponse::Defer
+    ///         } else {
+    ///             QuitResponse::Quit
+    ///         }
+    ///     })
+    ///     .run();
+    /// ```
+    pub fn on_quit_request_with_reason(
+        mut self,
+        f: fn(&mut S, QuitReason, &mut Tx) -> QuitResponse,
+    ) -> Self {
+        self.on_quit_request = Some(QuitRequestHook::WithReason(f));
         self
     }
 }

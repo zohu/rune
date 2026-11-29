@@ -23,13 +23,28 @@ mod mac {
     use std::time::Duration;
 
     use block2::{Block, RcBlock};
-    use objc2::{MainThreadMarker, msg_send, runtime::AnyObject};
+    use objc2::declare::ClassBuilder;
+    use objc2::rc::autoreleasepool;
+    use objc2::{MainThreadMarker, class, msg_send, runtime::{AnyObject, Sel}, sel};
     use objc2_app_kit::{NSApplication, NSApplicationActivationPolicy};
-    use rune::{App, AppSpec, QuitResponse, RunOptions, WindowSpec, el};
+    use rune::{App, AppSpec, QuitReason, QuitResponse, RunOptions, WindowSpec, el};
 
     const CASE: &str = "RUNE_MACOS_QUIT_REQUEST_CASE";
     const TERMINATE_NOW: usize = 1;
     const TERMINATE_LATER: usize = 2;
+
+    const fn four_cc(bytes: &[u8; 4]) -> u32 { u32::from_be_bytes(*bytes) }
+    const K_CORE_EVENT_CLASS: u32 = four_cc(b"aevt");
+    const K_AE_QUIT_APPLICATION: u32 = four_cc(b"quit");
+    const K_AE_QUIT_REASON: u32 = four_cc(b"why?");
+    const K_AE_LOG_OUT: u32 = four_cc(b"logo");
+    const K_AE_REALLY_LOG_OUT: u32 = four_cc(b"rlgo");
+    const K_AE_SHOW_RESTART_DIALOG: u32 = four_cc(b"rrst");
+    const K_AE_RESTART: u32 = four_cc(b"rest");
+    const K_AE_SHOW_SHUTDOWN_DIALOG: u32 = four_cc(b"rsdn");
+    const K_AE_SHUT_DOWN: u32 = four_cc(b"shut");
+    const K_AE_QUIT_ALL: u32 = four_cc(b"quia");
+    const NS_APPLE_EVENT_SEND_NO_REPLY: usize = 1;
 
     #[link(name = "CoreFoundation", kind = "framework")]
     unsafe extern "C" {
@@ -97,6 +112,61 @@ mod mac {
         }
     }
 
+    fn has_current_apple_event() -> bool {
+        autoreleasepool(|_| {
+            // SAFETY: main-thread Foundation calls inspecting NSAppleEventManager.currentAppleEvent.
+            unsafe {
+                let mgr: *mut AnyObject = msg_send![class!(NSAppleEventManager), sharedAppleEventManager];
+                let Some(mgr) = mgr.as_ref() else { return false };
+                let ev: *mut AnyObject = msg_send![mgr, currentAppleEvent];
+                !ev.is_null()
+            }
+        })
+    }
+
+    fn send_quit_apple_event(reason_attr: Option<u32>, reason_param: Option<u32>) {
+        autoreleasepool(|_| {
+            // SAFETY: main-thread Foundation calls building and synchronously dispatching an
+            // in-process `'aevt'/'quit'` AppleEvent targeting `currentProcessDescriptor`.
+            unsafe {
+                let target: *mut AnyObject = msg_send![class!(NSAppleEventDescriptor), currentProcessDescriptor];
+                let event: *mut AnyObject = msg_send![
+                    class!(NSAppleEventDescriptor),
+                    appleEventWithEventClass: K_CORE_EVENT_CLASS,
+                    eventID: K_AE_QUIT_APPLICATION,
+                    targetDescriptor: target,
+                    returnID: -1i16,
+                    transactionID: 0i32
+                ];
+                let event = event.as_ref().expect("NSAppleEventDescriptor missing");
+                if let Some(code) = reason_attr {
+                    let desc: *mut AnyObject = msg_send![class!(NSAppleEventDescriptor), descriptorWithEnumCode: code];
+                    let _: () = msg_send![event, setAttributeDescriptor: desc, forKeyword: K_AE_QUIT_REASON];
+                }
+                if let Some(code) = reason_param {
+                    let desc: *mut AnyObject = msg_send![class!(NSAppleEventDescriptor), descriptorWithEnumCode: code];
+                    let _: () = msg_send![event, setParamDescriptor: desc, forKeyword: K_AE_QUIT_REASON];
+                }
+                let mut err: *mut AnyObject = std::ptr::null_mut();
+                let _: *mut AnyObject = msg_send![
+                    event,
+                    sendEventWithOptions: NS_APPLE_EVENT_SEND_NO_REPLY,
+                    timeout: 5.0f64,
+                    error: &mut err
+                ];
+                assert!(err.is_null(), "sendEventWithOptions failed for quit AppleEvent");
+            }
+        });
+    }
+
+    fn reason_label(r: QuitReason) -> &'static str {
+        match r {
+            QuitReason::User => "User",
+            QuitReason::SessionEnd => "SessionEnd",
+            QuitReason::Unknown => "Unknown",
+        }
+    }
+
     static HOOK_COUNT: AtomicUsize = AtomicUsize::new(0);
     static QUIT_COUNT: AtomicUsize = AtomicUsize::new(0);
     static ORDER: Mutex<Vec<&'static str>> = Mutex::new(Vec::new());
@@ -118,6 +188,17 @@ mod mac {
             Some("hook_defers_then_tx_quit") => case_hook_defers_then_tx_quit(),
             Some("tx_quit_inside_hook") => case_tx_quit_inside_hook(),
             Some("two_hosts_order_and_short_circuit") => case_two_hosts_order_and_short_circuit(),
+            Some("reason_direct_terminate") => case_reason_direct_terminate(),
+            Some("reason_apple_event_dock") => case_reason_apple_event(None, None),
+            Some("reason_apple_event_logout_logo") => case_reason_apple_event(Some(K_AE_LOG_OUT), None),
+            Some("reason_apple_event_logout_rlgo") => case_reason_apple_event(Some(K_AE_REALLY_LOG_OUT), None),
+            Some("reason_apple_event_restart_rrst") => case_reason_apple_event(Some(K_AE_SHOW_RESTART_DIALOG), None),
+            Some("reason_apple_event_restart_rest") => case_reason_apple_event(Some(K_AE_RESTART), None),
+            Some("reason_apple_event_shutdown_rsdn") => case_reason_apple_event(Some(K_AE_SHOW_SHUTDOWN_DIALOG), None),
+            Some("reason_apple_event_shutdown_shut") => case_reason_apple_event(Some(K_AE_SHUT_DOWN), None),
+            Some("reason_apple_event_unknown_quia") => case_reason_apple_event(Some(K_AE_QUIT_ALL), None),
+            Some("reason_apple_event_param_rest") => case_reason_apple_event(None, Some(K_AE_RESTART)),
+            Some("reason_survives_cleared_apple_event") => case_reason_survives_cleared_apple_event(),
             _ => parent(),
         }
     }
@@ -157,6 +238,59 @@ mod mac {
             (
                 "two_hosts_order_and_short_circuit",
                 &["AFTER_T1=h1,h2", "AFTER_T2=h1,h2,h1", "QUIT_TOTAL=2"][..],
+            ),
+            (
+                "reason_direct_terminate",
+                &["HOOK_REASON=User", "API_REASON=User", "SESSION_ENDING=false", "QUIT_REASON=User", "QUIT_SESSION_ENDING=false"][..],
+            ),
+            (
+                "reason_apple_event_dock",
+                &["HOOK_REASON=User", "API_REASON=User", "SESSION_ENDING=false", "QUIT_REASON=User", "QUIT_SESSION_ENDING=false"][..],
+            ),
+            (
+                "reason_apple_event_logout_logo",
+                &["HOOK_REASON=SessionEnd", "API_REASON=SessionEnd", "SESSION_ENDING=true", "QUIT_REASON=SessionEnd", "QUIT_SESSION_ENDING=true"][..],
+            ),
+            (
+                "reason_apple_event_logout_rlgo",
+                &["HOOK_REASON=SessionEnd", "API_REASON=SessionEnd", "SESSION_ENDING=true", "QUIT_REASON=SessionEnd", "QUIT_SESSION_ENDING=true"][..],
+            ),
+            (
+                "reason_apple_event_restart_rrst",
+                &["HOOK_REASON=SessionEnd", "API_REASON=SessionEnd", "SESSION_ENDING=true", "QUIT_REASON=SessionEnd", "QUIT_SESSION_ENDING=true"][..],
+            ),
+            (
+                "reason_apple_event_restart_rest",
+                &["HOOK_REASON=SessionEnd", "API_REASON=SessionEnd", "SESSION_ENDING=true", "QUIT_REASON=SessionEnd", "QUIT_SESSION_ENDING=true"][..],
+            ),
+            (
+                "reason_apple_event_shutdown_rsdn",
+                &["HOOK_REASON=SessionEnd", "API_REASON=SessionEnd", "SESSION_ENDING=true", "QUIT_REASON=SessionEnd", "QUIT_SESSION_ENDING=true"][..],
+            ),
+            (
+                "reason_apple_event_shutdown_shut",
+                &["HOOK_REASON=SessionEnd", "API_REASON=SessionEnd", "SESSION_ENDING=true", "QUIT_REASON=SessionEnd", "QUIT_SESSION_ENDING=true"][..],
+            ),
+            (
+                "reason_apple_event_unknown_quia",
+                &["HOOK_REASON=Unknown", "API_REASON=Unknown", "SESSION_ENDING=false", "QUIT_REASON=Unknown", "QUIT_SESSION_ENDING=false"][..],
+            ),
+            (
+                "reason_apple_event_param_rest",
+                &["HOOK_REASON=SessionEnd", "API_REASON=SessionEnd", "SESSION_ENDING=true", "QUIT_REASON=SessionEnd", "QUIT_SESSION_ENDING=true"][..],
+            ),
+            (
+                "reason_survives_cleared_apple_event",
+                &[
+                    "HANDLER_SAW_AE=true",
+                    "DELEGATE_ANSWER=2",
+                    "AFTER_SEND_AE=false",
+                    "HOOK_AE_PRESENT=false",
+                    "HOOK_REASON=SessionEnd",
+                    "API_REASON=SessionEnd",
+                    "SESSION_ENDING=true",
+                    "QUIT_RAN=1",
+                ][..],
             ),
         ] {
             let (status, log) = run_child(case);
@@ -403,5 +537,134 @@ mod mac {
         });
         assert!(res.is_ok(), "run_windows_with failed: {res:?}");
         assert_eq!(QUIT_COUNT.load(Ordering::SeqCst), 2);
+    }
+
+    fn case_reason_direct_terminate() {
+        let app = App::new(AppSpec::new("reason-direct", (120.0, 80.0), || (), |_, _| el()))
+            .args(Vec::<String>::new())
+            .accessory()
+            .windowless()
+            .on_quit_request_with_reason(|_, reason, _| {
+                eprintln!("HOOK_REASON={}", reason_label(reason));
+                eprintln!("API_REASON={}", reason_label(rune::quit_reason()));
+                eprintln!("SESSION_ENDING={}", rune::session_ending());
+                QuitResponse::Quit
+            })
+            .on_quit(|_, _| {
+                eprintln!("QUIT_REASON={}", reason_label(rune::quit_reason()));
+                eprintln!("QUIT_SESSION_ENDING={}", rune::session_ending());
+            });
+        let handle = app.handle();
+        after_resumed(&handle, || {
+            let mtm = MainThreadMarker::new().expect("main thread");
+            let ns = check_hidden_app(mtm);
+            trigger_real_terminate(&ns);
+        });
+        app.run();
+    }
+
+    fn case_reason_apple_event(reason_attr: Option<u32>, reason_param: Option<u32>) {
+        let app = App::new(AppSpec::new("reason-ae", (120.0, 80.0), || (), |_, _| el()))
+            .args(Vec::<String>::new())
+            .accessory()
+            .windowless()
+            .on_quit_request_with_reason(|_, reason, _| {
+                eprintln!("HOOK_REASON={}", reason_label(reason));
+                eprintln!("API_REASON={}", reason_label(rune::quit_reason()));
+                eprintln!("SESSION_ENDING={}", rune::session_ending());
+                QuitResponse::Quit
+            })
+            .on_quit(|_, _| {
+                eprintln!("QUIT_REASON={}", reason_label(rune::quit_reason()));
+                eprintln!("QUIT_SESSION_ENDING={}", rune::session_ending());
+            });
+        let handle = app.handle();
+        after_resumed(&handle, move || {
+            let mtm = MainThreadMarker::new().expect("main thread");
+            let _ns = check_hidden_app(mtm);
+            send_quit_apple_event(reason_attr, reason_param);
+        });
+        app.run();
+    }
+
+    extern "C" fn capture_quit_ae_and_return_later(
+        _: *mut AnyObject,
+        _: Sel,
+        _: *mut AnyObject,
+        _: *mut AnyObject,
+    ) {
+        let mtm = MainThreadMarker::new().expect("main thread");
+        let ns = NSApplication::sharedApplication(mtm);
+        eprintln!("HANDLER_SAW_AE={}", has_current_apple_event());
+        let reply = ask_delegate_directly(&ns);
+        eprintln!("DELEGATE_ANSWER={reply}");
+        assert_eq!(reply, TERMINATE_LATER);
+    }
+
+    fn case_reason_survives_cleared_apple_event() {
+        rune::orderly_exit();
+        let app = App::new(AppSpec::new("reason-async", (120.0, 80.0), || (), |_, _| el()))
+            .args(Vec::<String>::new())
+            .accessory()
+            .windowless()
+            .on_quit_request_with_reason(|_, reason, _| {
+                eprintln!("HOOK_AE_PRESENT={}", has_current_apple_event());
+                eprintln!("HOOK_REASON={}", reason_label(reason));
+                eprintln!("API_REASON={}", reason_label(rune::quit_reason()));
+                eprintln!("SESSION_ENDING={}", rune::session_ending());
+                HOOK_COUNT.fetch_add(1, Ordering::SeqCst);
+                QuitResponse::Defer
+            })
+            .on_quit(|_, _| {
+                let n = QUIT_COUNT.fetch_add(1, Ordering::SeqCst) + 1;
+                eprintln!("QUIT_RAN={n}");
+            });
+        let handle = app.handle();
+        let quit_handle = handle.clone();
+        after_resumed(&handle, move || {
+            let mtm = MainThreadMarker::new().expect("main thread");
+            let _ns = check_hidden_app(mtm);
+            // Install a temporary handler for `'aevt'/'quit'` that invokes Rune's
+            // `applicationShouldTerminate:` while `currentAppleEvent` is populated and
+            // immediately unwinds before `WakeEvent::QuitRequest` runs on the event loop,
+            // proving the reason was captured synchronously before `currentAppleEvent` cleared.
+            let mut builder = ClassBuilder::new(c"RuneQuitReasonTestHandler", class!(NSObject))
+                .expect("register test AE handler class");
+            // SAFETY: method signature matches `(id, SEL, NSAppleEventDescriptor*, NSAppleEventDescriptor*) -> void`.
+            unsafe {
+                builder.add_method(
+                    sel!(handleQuitEvent:withReplyEvent:),
+                    capture_quit_ae_and_return_later as extern "C" fn(_, _, _, _),
+                );
+            }
+            let cls = builder.register();
+            autoreleasepool(|_| {
+                // SAFETY: main-thread Foundation calls installing the test AE handler and
+                // dispatching a real `'aevt'/'quit'` with `kAEQuitReason = 'logo'`.
+                unsafe {
+                    let handler: *mut AnyObject = msg_send![cls, new];
+                    let mgr: *mut AnyObject = msg_send![class!(NSAppleEventManager), sharedAppleEventManager];
+                    let _: () = msg_send![
+                        mgr,
+                        setEventHandler: handler,
+                        andSelector: sel!(handleQuitEvent:withReplyEvent:),
+                        forEventClass: K_CORE_EVENT_CLASS,
+                        andEventID: K_AE_QUIT_APPLICATION
+                    ];
+                }
+            });
+            send_quit_apple_event(Some(K_AE_LOG_OUT), None);
+            eprintln!("AFTER_SEND_AE={}", has_current_apple_event());
+            assert!(!has_current_apple_event(), "currentAppleEvent must be cleared after handler unwinds");
+            std::thread::spawn(move || {
+                let start = rune::time::now();
+                while HOOK_COUNT.load(Ordering::SeqCst) == 0 && start.elapsed() < Duration::from_secs(5) {
+                    std::thread::sleep(Duration::from_millis(10));
+                }
+                std::thread::sleep(Duration::from_millis(50));
+                quit_handle.quit();
+            });
+        });
+        app.run();
     }
 }
